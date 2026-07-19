@@ -17,7 +17,8 @@
     -webkit-user-select:none; user-select:none;
   }
   h1{ font-size:16px; margin:0; letter-spacing:.08em; font-weight:600; opacity:.85; }
-  #wrap{ position:relative; width:min(900px,100%); }
+  /* 縦の狭い画面でも HUD が画面外に落ちないよう、盤面を高さにも合わせる */
+  #wrap{ position:relative; width:min(900px, 100%, (100vh - 170px) * 1.5); }
   canvas{ width:100%; height:auto; display:block; border-radius:8px;
           box-shadow:0 10px 30px #0009; touch-action:none; cursor:crosshair; }
   #hud{ display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center;
@@ -48,26 +49,29 @@
 <script>
 "use strict";
 /* ===================== 定数 =====================
-   窓の検算（check.mjs と同じ式）:
-     打数 n を打つ瞬間の半径 = R0 * GROW^(n-1)
-     砂を押し通れる  : r >= SAND_MIN            → n >= 4
-     巣穴に沈める    : r*SINK_K + d < R_HOLE    → 許容ズレ dMax = R_HOLE - r*SINK_K
-     dMax >= TOL(6px) を「実用的に入る」とすると n <= 9
-   → 成功しうる打数の窓 = 4〜9 打（6打ぶん）。理論上は 4〜11 打。
-   起動時に assertWindow() で毎回検算する。
+   二つの締切に挟まれた「成功する打数の窓」の検算:
+     打数 n を打つ瞬間の半径 = R0 * GROW^(n-1)   （止まるたびに太るので n-1 乗）
+     手前の締切 — 砂を押し通せる : r >= SAND_MIN(15)  → n >= 4
+     奥の締切  — 巣穴に収まる    : r <  R_HOLE(26)    → n <= 7
+   → 窓 = 4,5,6,7 打（4打ぶん）。起動時に assertWindow() で毎回確かめる。
+
+   砂が「小さいうちは抜けられない」ことの検算:
+     砂の中での一打の最大移動距離 = vmax/(1-FR_SAND_STOP) = 15.75/0.55 ≒ 28.6px
+     半径が15未満でいられるのは砂に入ってから高々3打 → 進入点+85.8px までしか届かない
+     砂幅 140px > 85.8px なので、しきい値に育つ前に反対側へ抜けることはできない。
 ================================================== */
 const W=900, H=600;
 const WALL=20;                      // 外壁の内側
 const R0=10, GROW=1.15, R_MAX=55;   // 球
 const SAND_MIN=15;                  // 砂を押し通せる最小半径
-const R_HOLE=26, SINK_K=0.6, TOL=6; // 巣穴
-const MAXPULL=150, POWER=0.105;     // 入力
-const FR_GRASS=0.977, FR_SAND_PASS=0.955, FR_SAND_STOP=0.80;
+const R_HOLE=26, SINK_K=0.6;        // 巣穴（r >= R_HOLE の球は入らない）
+const MAXPULL=150, POWER=0.105;     // 入力 → 初速の上限 vmax = 15.75
+const FR_GRASS=0.977, FR_SAND_PASS=0.968, FR_SAND_STOP=0.45;
 const REST_WALL=0.45, REST_ROCK=0.50;  // 反射の減衰は強め
 const STOP_V=0.22, SUB=5;
 
-const SAND={x:540,y:WALL,w:110,h:H-WALL*2};   // 全高。迂回路は無い
-const HOLE={x:795,y:300};
+const SAND={x:540,y:WALL,w:140,h:H-WALL*2};   // 全高。迂回路は無い
+const HOLE={x:800,y:300};
 const ROCKS=[{x:340,y:148,r:38},{x:340,y:452,r:38},{x:715,y:110,r:26}];
 const START={x:110,y:300};
 
@@ -83,7 +87,8 @@ function reset(){
 
 /* ===================== 物理 ===================== */
 const inSand=(x,y)=> x>SAND.x && x<SAND.x+SAND.w && y>SAND.y && y<SAND.y+SAND.h;
-const sinkTolerance=r=> R_HOLE - r*SINK_K;      // 沈むのに許される穴中心からのズレ
+// 沈むのに許される穴中心からのズレ。球が穴以上に大きければ -1（もう入らない）
+const sinkTolerance=r=> r>=R_HOLE ? -1 : R_HOLE - r*SINK_K;
 
 function collide(b){
   if(b.x<WALL+b.r){ b.x=WALL+b.r; b.vx=Math.abs(b.vx)*REST_WALL; }
@@ -101,13 +106,21 @@ function collide(b){
   }
 }
 
-// 巣穴の判定: 収まれば沈む / 大きすぎ・外れすぎなら縁で弾かれる
+// 巣穴の判定: 穴より小さければ沈む（縁にかかると吸い込まれる）/ 大きければ縁で弾かれる
 function holeCheck(b){
   const dx=b.x-HOLE.x, dy=b.y-HOLE.y, d=Math.hypot(dx,dy);
-  if(d + b.r*SINK_K < R_HOLE) return "sunk";
-  if(d < R_HOLE){
-    const nx=dx/(d||1), ny=dy/(d||1);
-    b.x=HOLE.x+nx*R_HOLE; b.y=HOLE.y+ny*R_HOLE;
+  const nx=dx/(d||1), ny=dy/(d||1);
+  if(b.r<R_HOLE){
+    if(d + b.r*SINK_K < R_HOLE) return "sunk";
+    if(d < R_HOLE + b.r*0.5){          // 縁にかかると穴へ引き込まれる
+      b.vx-=nx*0.05; b.vy-=ny*0.05;
+      b.vx*=0.99; b.vy*=0.99;
+    }
+    return null;
+  }
+  const rim=R_HOLE+b.r*0.30;           // 穴に収まらない球は縁に乗り上げて跳ね返る
+  if(d<rim){
+    b.x=HOLE.x+nx*rim; b.y=HOLE.y+ny*rim;
     const dot=b.vx*nx+b.vy*ny;
     if(dot<0){ b.vx=(b.vx-2*dot*nx)*0.55; b.vy=(b.vy-2*dot*ny)*0.55; }
     return "rim";
@@ -202,10 +215,10 @@ function tick(){
 }
 
 /* ===================== HUD ===================== */
-// 巣穴に「実用的に」入る残り打数（許容ズレが TOL を切るまで）
+// 巣穴に入る残り打数（球が穴より大きくなるまで）
 function shotsLeft(){
   let n=0;
-  for(let r=ball.r; sinkTolerance(r)>=TOL && n<40; r*=GROW) n++;
+  for(let r=ball.r; r<R_HOLE && n<40; r*=GROW) n++;
   return n;
 }
 // 砂を押し通せるまでに必要な打数
@@ -324,13 +337,21 @@ function draw(){
   drawBeetle();
   drawBall();
 
+  // メッセージは盤面上端に出す（中央だと球そのものを隠してしまう）
   if(msg){
+    const cy=78;
     g.textAlign="center";
-    g.font='bold 30px "Hiragino Sans","Noto Sans JP",sans-serif';
-    g.lineWidth=6; g.strokeStyle="#0009"; g.strokeText(msg.t,W/2,H/2-14);
-    g.fillStyle=phase==="sunk"?"#ffe9a8":"#ffc0a8"; g.fillText(msg.t,W/2,H/2-14);
-    g.font='15px "Hiragino Sans","Noto Sans JP",sans-serif';
-    g.strokeText(msg.s,W/2,H/2+16); g.fillStyle="#fff8e8cc"; g.fillText(msg.s,W/2,H/2+16);
+    g.font='bold 28px "Hiragino Sans","Noto Sans JP",sans-serif';
+    const w1=g.measureText(msg.t).width;
+    g.font='14px "Hiragino Sans","Noto Sans JP",sans-serif';
+    const w=Math.max(w1, g.measureText(msg.s).width, 200)+56;
+    g.font='bold 28px "Hiragino Sans","Noto Sans JP",sans-serif';
+    g.fillStyle="#00000099";
+    if(g.roundRect){ g.beginPath(); g.roundRect(W/2-w/2,cy-32,w,68,10); g.fill(); }
+    else g.fillRect(W/2-w/2,cy-32,w,68);
+    g.fillStyle=phase==="sunk"?"#ffe9a8":"#ffc0a8"; g.fillText(msg.t,W/2,cy);
+    g.font='14px "Hiragino Sans","Noto Sans JP",sans-serif';
+    g.fillStyle="#fff8e8cc"; g.fillText(msg.s,W/2,cy+24);
   }
 }
 
@@ -394,7 +415,7 @@ function assertWindow(){
   const ok=[];
   for(let n=1;n<=20;n++){
     const r=R0*Math.pow(GROW,n-1);
-    if(r>=SAND_MIN && sinkTolerance(r)>=TOL) ok.push(n);
+    if(r>=SAND_MIN && r<R_HOLE) ok.push(n);
   }
   const line=`成功しうる打数の窓: ${ok[0]}〜${ok[ok.length-1]}打 (${ok.length}打ぶん)`;
   if(ok.length<3) console.error("レベル設計NG: 窓が3打未満 —",line);

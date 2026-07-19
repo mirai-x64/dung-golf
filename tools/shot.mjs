@@ -3,7 +3,7 @@ import fs from 'node:fs';
 const settle=async()=>{ for(let i=0;i<900;i++){ if(await ev('__debug.phase')!=='roll') return; await wait(16);} };
 const snap=async n=>{ await wait(250);
   const r=await send('Page.captureScreenshot',{format:'png'});
-  fs.writeFileSync(`/tmp/dg/${n}.png`,Buffer.from((r.result.data||r.result.result.data),'base64'));
+  fs.writeFileSync(`./${n}.png`,Buffer.from((r.result.data||r.result.result.data),'base64'));
 };
 await ev('__debug.reset()'); await snap('s1-start');
 // 砂に埋まった状態

@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>玉ころがしゴルフ — 打つほど球は大きくなる</title>
+<style>
+  :root{ --ink:#2b1d10; --paper:#e8dcc0; }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; height:100%; }
+  body{
+    background:#241a11;
+    color:var(--paper);
+    font:14px/1.6 "Hiragino Sans","Noto Sans JP","Yu Gothic",sans-serif;
+    display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:10px; padding:12px;
+    -webkit-user-select:none; user-select:none;
+  }
+  h1{ font-size:16px; margin:0; letter-spacing:.08em; font-weight:600; opacity:.85; }
+  #wrap{ position:relative; width:min(900px,100%); }
+  canvas{ width:100%; height:auto; display:block; border-radius:8px;
+          box-shadow:0 10px 30px #0009; touch-action:none; cursor:crosshair; }
+  #hud{ display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center;
+        width:min(900px,100%); font-size:13px; }
+  .chip{ background:#0004; border:1px solid #ffffff1f; border-radius:999px;
+         padding:3px 12px; white-space:nowrap; }
+  .chip b{ color:#ffd98a; font-weight:600; }
+  #retry{ margin-left:auto; background:#8a5a2b; color:#fff3dd; border:0;
+          border-radius:6px; padding:6px 16px; font:inherit; font-weight:600; cursor:pointer; }
+  #retry:hover{ background:#a06c36; }
+  #tip{ font-size:12px; opacity:.55; text-align:center; }
+</style>
+</head>
+<body>
+
+<h1>玉ころがしゴルフ — 打つほど球は大きくなる</h1>
+
+<div id="wrap"><canvas id="cv" width="900" height="600"></canvas></div>
+
+<div id="hud">
+  <span class="chip">打数 <b id="hShots">0</b></span>
+  <span class="chip">球の半径 <b id="hR">10.0</b></span>
+  <span class="chip" id="hGate">砂地まで あと<b>3</b>打</span>
+  <button id="retry">リトライ (R)</button>
+</div>
+<div id="tip">ドラッグして引っ張り、離すと転がる。止まるたびに球は 1.15 倍に太る。</div>
+
+<script>
+"use strict";
+/* ===================== 定数 =====================
+   窓の検算（check.mjs と同じ式）:
+     打数 n を打つ瞬間の半径 = R0 * GROW^(n-1)
+     砂を押し通れる  : r >= SAND_MIN            → n >= 4
+     巣穴に沈める    : r*SINK_K + d < R_HOLE    → 許容ズレ dMax = R_HOLE - r*SINK_K
+     dMax >= TOL(6px) を「実用的に入る」とすると n <= 9
+   → 成功しうる打数の窓 = 4〜9 打（6打ぶん）。理論上は 4〜11 打。
+   起動時に assertWindow() で毎回検算する。
+================================================== */
+const W=900, H=600;
+const WALL=20;                      // 外壁の内側
+const R0=10, GROW=1.15, R_MAX=55;   // 球
+const SAND_MIN=15;                  // 砂を押し通せる最小半径
+const R_HOLE=26, SINK_K=0.6, TOL=6; // 巣穴
+const MAXPULL=150, POWER=0.105;     // 入力
+const FR_GRASS=0.977, FR_SAND_PASS=0.955, FR_SAND_STOP=0.80;
+const REST_WALL=0.45, REST_ROCK=0.50;  // 反射の減衰は強め
+const STOP_V=0.22, SUB=5;
+
+const SAND={x:540,y:WALL,w:110,h:H-WALL*2};   // 全高。迂回路は無い
+const HOLE={x:795,y:300};
+const ROCKS=[{x:340,y:148,r:38},{x:340,y:452,r:38},{x:715,y:110,r:26}];
+const START={x:110,y:300};
+
+/* ===================== 状態 ===================== */
+const cv=document.getElementById("cv"), g=cv.getContext("2d");
+let ball, shots, phase, drag, flash, msg, path;
+
+function reset(){
+  ball={x:START.x,y:START.y,r:R0,vx:0,vy:0,ang:0};
+  shots=0; phase="aim"; drag=null; flash=0; msg=null; path=null;
+  syncHud();
+}
+
+/* ===================== 物理 ===================== */
+const inSand=(x,y)=> x>SAND.x && x<SAND.x+SAND.w && y>SAND.y && y<SAND.y+SAND.h;
+const sinkTolerance=r=> R_HOLE - r*SINK_K;      // 沈むのに許される穴中心からのズレ
+
+function collide(b){
+  if(b.x<WALL+b.r){ b.x=WALL+b.r; b.vx=Math.abs(b.vx)*REST_WALL; }
+  if(b.x>W-WALL-b.r){ b.x=W-WALL-b.r; b.vx=-Math.abs(b.vx)*REST_WALL; }
+  if(b.y<WALL+b.r){ b.y=WALL+b.r; b.vy=Math.abs(b.vy)*REST_WALL; }
+  if(b.y>H-WALL-b.r){ b.y=H-WALL-b.r; b.vy=-Math.abs(b.vy)*REST_WALL; }
+  for(const k of ROCKS){
+    const dx=b.x-k.x, dy=b.y-k.y, d=Math.hypot(dx,dy), min=k.r+b.r;
+    if(d<min && d>0.001){
+      const nx=dx/d, ny=dy/d;
+      b.x=k.x+nx*min; b.y=k.y+ny*min;
+      const dot=b.vx*nx+b.vy*ny;
+      if(dot<0){ b.vx=(b.vx-2*dot*nx)*REST_ROCK; b.vy=(b.vy-2*dot*ny)*REST_ROCK; }
+    }
+  }
+}
+
+// 巣穴の判定: 収まれば沈む / 大きすぎ・外れすぎなら縁で弾かれる
+function holeCheck(b){
+  const dx=b.x-HOLE.x, dy=b.y-HOLE.y, d=Math.hypot(dx,dy);
+  if(d + b.r*SINK_K < R_HOLE) return "sunk";
+  if(d < R_HOLE){
+    const nx=dx/(d||1), ny=dy/(d||1);
+    b.x=HOLE.x+nx*R_HOLE; b.y=HOLE.y+ny*R_HOLE;
+    const dot=b.vx*nx+b.vy*ny;
+    if(dot<0){ b.vx=(b.vx-2*dot*nx)*0.55; b.vy=(b.vy-2*dot*ny)*0.55; }
+    return "rim";
+  }
+  return null;
+}
+
+// 1フレーム進める。返り値は "sunk" / "rim" / null
+function stepBall(b){
+  let ev=null;
+  for(let i=0;i<SUB;i++){
+    const f = inSand(b.x,b.y) ? (b.r>=SAND_MIN?FR_SAND_PASS:FR_SAND_STOP) : FR_GRASS;
+    const fs=Math.pow(f,1/SUB);
+    b.x+=b.vx/SUB; b.y+=b.vy/SUB;
+    b.ang+=Math.hypot(b.vx,b.vy)/SUB/b.r;
+    b.vx*=fs; b.vy*=fs;
+    collide(b);
+    const h=holeCheck(b);
+    if(h==="sunk") return "sunk";
+    if(h==="rim") ev="rim";
+  }
+  return ev;
+}
+
+// 予測線用。実物と同じ物理で回すが、見せるのは前半だけ（全部見せると考える所が無くなる）
+function simulate(vx,vy){
+  const b={x:ball.x,y:ball.y,r:ball.r,vx,vy,ang:0}, pts=[];
+  for(let i=0;i<420;i++){
+    const ev=stepBall(b);
+    pts.push({x:b.x,y:b.y});
+    if(ev==="sunk") break;
+    if(Math.hypot(b.vx,b.vy)<STOP_V) break;
+  }
+  return pts;
+}
+
+/* ===================== 入力 ===================== */
+function pos(e){
+  const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height};
+}
+function pullVec(){
+  if(!drag) return {x:0,y:0,len:0};
+  let dx=drag.sx-drag.cx, dy=drag.sy-drag.cy;
+  const len=Math.hypot(dx,dy);
+  if(len>MAXPULL){ dx*=MAXPULL/len; dy*=MAXPULL/len; }
+  return {x:dx,y:dy,len:Math.min(len,MAXPULL)};
+}
+cv.addEventListener("pointerdown",e=>{
+  if(phase!=="aim") return;
+  const p=pos(e); cv.setPointerCapture(e.pointerId);
+  drag={sx:p.x,sy:p.y,cx:p.x,cy:p.y}; msg=null;
+});
+cv.addEventListener("pointermove",e=>{
+  if(!drag) return;
+  const p=pos(e); drag.cx=p.x; drag.cy=p.y;
+  const v=pullVec();
+  path = v.len>4 ? simulate(v.x*POWER,v.y*POWER) : null;
+});
+function release(){
+  if(!drag) return;
+  const v=pullVec(); drag=null; path=null;
+  if(v.len<=4) return;                       // 誤タップは打たない
+  ball.vx=v.x*POWER; ball.vy=v.y*POWER;
+  shots++; phase="roll"; syncHud();
+}
+cv.addEventListener("pointerup",release);
+cv.addEventListener("pointercancel",release);
+addEventListener("keydown",e=>{ if(e.key==="r"||e.key==="R") reset(); });
+document.getElementById("retry").onclick=reset;
+
+/* ===================== ループ ===================== */
+function tick(){
+  if(flash>0) flash--;
+  if(phase==="roll"){
+    const ev=stepBall(ball);
+    if(ev==="rim"){ flash=22; msg={t:"縁で弾かれた",s:"球が大きすぎる／狙いが外れた"}; }
+    if(ev==="sunk"){
+      phase="sunk";
+      msg={t:`巣穴に落ちた！ ${shots} 打`,s:"R でもう一度"};
+    }else if(Math.hypot(ball.vx,ball.vy)<STOP_V){
+      ball.vx=ball.vy=0;
+      ball.r=Math.min(R_MAX, ball.r*GROW);   // 止まるたびに太る
+      phase="aim";
+      if(sinkTolerance(ball.r)<=0) msg={t:"詰み: 巣穴より球が大きい",s:"R でリトライ"};
+      else if(inSand(ball.x,ball.y)&&ball.r<SAND_MIN) msg={t:"砂に埋まった",s:"その場で打って球を育てろ"};
+      syncHud();
+    }
+  }
+  draw();
+  requestAnimationFrame(tick);
+}
+
+/* ===================== HUD ===================== */
+// 巣穴に「実用的に」入る残り打数（許容ズレが TOL を切るまで）
+function shotsLeft(){
+  let n=0;
+  for(let r=ball.r; sinkTolerance(r)>=TOL && n<40; r*=GROW) n++;
+  return n;
+}
+// 砂を押し通せるまでに必要な打数
+function shotsToSand(){
+  let n=0;
+  for(let r=ball.r; r<SAND_MIN && n<40; r*=GROW) n++;
+  return n;
+}
+function syncHud(){
+  hShots.textContent=shots;
+  hR.textContent=ball.r.toFixed(1);
+  const s=shotsToSand();
+  hGate.innerHTML = s>0
+    ? `砂地を抜けるまで あと<b>${s}</b>打 育てる`
+    : `巣穴に入るのは あと<b>${shotsLeft()}</b>打まで`;
+}
+
+/* ===================== 描画 ===================== */
+// 土と草のざらつきは毎フレーム描くと重いので一度だけ焼く
+const bg=document.createElement("canvas"); bg.width=W; bg.height=H;
+(function bakeBg(){
+  const c=bg.getContext("2d");
+  let s=12345; const rnd=()=> (s=(s*1103515245+12345)&0x7fffffff)/0x7fffffff;
+  c.fillStyle="#5d4128"; c.fillRect(0,0,W,H);
+  for(let i=0;i<5200;i++){                       // 土の粒
+    c.fillStyle=`rgba(${30+rnd()*90|0},${20+rnd()*60|0},10,${.05+rnd()*.16})`;
+    c.fillRect(rnd()*W,rnd()*H,1+rnd()*2,1+rnd()*2);
+  }
+  for(let i=0;i<420;i++){                        // 草
+    const x=rnd()*W,y=rnd()*H;
+    if(inSand(x,y)) continue;
+    c.strokeStyle=`rgba(${70+rnd()*60|0},${110+rnd()*70|0},${40+rnd()*30|0},.55)`;
+    c.lineWidth=1.4;
+    for(let k=0;k<3;k++){
+      c.beginPath(); c.moveTo(x,y);
+      c.quadraticCurveTo(x+(rnd()-.5)*8,y-6,x+(rnd()-.5)*14,y-11-rnd()*7); c.stroke();
+    }
+  }
+  // 外壁（土の断面）
+  c.fillStyle="#3a2716"; c.fillRect(0,0,W,WALL); c.fillRect(0,H-WALL,W,WALL);
+  c.fillRect(0,0,WALL,H); c.fillRect(W-WALL,0,WALL,H);
+  c.strokeStyle="#00000055"; c.lineWidth=2; c.strokeRect(WALL,WALL,W-WALL*2,H-WALL*2);
+})();
+
+function draw(){
+  g.drawImage(bg,0,0);
+
+  // --- 砂地 ---
+  g.save();
+  g.fillStyle="#d6c088";
+  g.fillRect(SAND.x,SAND.y,SAND.w,SAND.h);
+  g.strokeStyle="#00000030"; g.lineWidth=2; g.strokeRect(SAND.x,SAND.y,SAND.w,SAND.h);
+  let s=777; const rnd=()=> (s=(s*1103515245+12345)&0x7fffffff)/0x7fffffff;
+  for(let i=0;i<900;i++){
+    g.fillStyle=`rgba(150,120,60,${.10+rnd()*.22})`;
+    g.fillRect(SAND.x+rnd()*SAND.w, SAND.y+rnd()*SAND.h, 2,2);
+  }
+  g.fillStyle="#00000038";
+  g.font='bold 15px "Hiragino Sans","Noto Sans JP",sans-serif';
+  g.textAlign="center";
+  g.save(); g.translate(SAND.x+SAND.w/2,120); g.rotate(Math.PI/2);
+  g.fillText(`砂地  半径 ${SAND_MIN} 未満は埋まる`,0,5); g.restore();
+  g.restore();
+
+  // --- 岩 ---
+  for(const k of ROCKS){
+    g.beginPath(); g.arc(k.x,k.y+4,k.r,0,7); g.fillStyle="#00000040"; g.fill();
+    const gr=g.createRadialGradient(k.x-k.r*.35,k.y-k.r*.35,2,k.x,k.y,k.r);
+    gr.addColorStop(0,"#9b9086"); gr.addColorStop(1,"#5a5049");
+    g.beginPath(); g.arc(k.x,k.y,k.r,0,7); g.fillStyle=gr; g.fill();
+    g.strokeStyle="#00000055"; g.lineWidth=2; g.stroke();
+  }
+
+  // --- 巣穴 ---
+  const tol=sinkTolerance(ball.r);
+  g.beginPath(); g.arc(HOLE.x,HOLE.y,R_HOLE+5,0,7);
+  g.fillStyle="#3a2818"; g.fill();
+  const hg=g.createRadialGradient(HOLE.x,HOLE.y,1,HOLE.x,HOLE.y,R_HOLE);
+  hg.addColorStop(0,"#000"); hg.addColorStop(1,"#20150c");
+  g.beginPath(); g.arc(HOLE.x,HOLE.y,R_HOLE,0,7); g.fillStyle=hg; g.fill();
+  if(tol>0){   // まだ入る大きさなら、許される芯のズレを描く
+    g.beginPath(); g.arc(HOLE.x,HOLE.y,tol,0,7);
+    g.strokeStyle=flash>0?"#ff8f6a":"#6fd08a"; g.setLineDash([4,4]);
+    g.lineWidth=2; g.stroke(); g.setLineDash([]);
+  }
+  if(flash>0){
+    g.beginPath(); g.arc(HOLE.x,HOLE.y,R_HOLE+3+ (22-flash)*1.6,0,7);
+    g.strokeStyle=`rgba(255,120,80,${flash/22})`; g.lineWidth=3; g.stroke();
+  }
+
+  // --- 看板 ---
+  drawSign(770,505, tol>0 ? `巣穴まで あと${shotsLeft()}打` : `大きすぎる`);
+
+  // --- 予測線（前半のみ） ---
+  if(path && path.length>3){
+    const n=Math.max(4,Math.floor(path.length*0.45));
+    for(let i=0;i<n;i+=6){
+      g.beginPath(); g.arc(path[i].x,path[i].y,2.2,0,7);
+      g.fillStyle=`rgba(255,240,200,${.5*(1-i/n)+.12})`; g.fill();
+    }
+  }
+
+  // --- 引っ張り線 ---
+  if(drag){
+    const v=pullVec(), t=v.len/MAXPULL;
+    g.strokeStyle=`rgba(255,${220-140*t|0},120,.9)`; g.lineWidth=3; g.setLineDash([7,5]);
+    g.beginPath(); g.moveTo(ball.x,ball.y); g.lineTo(ball.x-v.x,ball.y-v.y); g.stroke();
+    g.setLineDash([]);
+    g.beginPath(); g.moveTo(ball.x,ball.y);
+    g.lineTo(ball.x+v.x*0.55,ball.y+v.y*0.55); g.strokeStyle="#fff3d0cc"; g.lineWidth=2; g.stroke();
+    // 力メーター
+    g.fillStyle="#0007"; g.fillRect(ball.x-32,ball.y+ball.r+12,64,7);
+    g.fillStyle=`rgb(255,${220-140*t|0},120)`; g.fillRect(ball.x-32,ball.y+ball.r+12,64*t,7);
+  }
+
+  drawBeetle();
+  drawBall();
+
+  if(msg){
+    g.textAlign="center";
+    g.font='bold 30px "Hiragino Sans","Noto Sans JP",sans-serif';
+    g.lineWidth=6; g.strokeStyle="#0009"; g.strokeText(msg.t,W/2,H/2-14);
+    g.fillStyle=phase==="sunk"?"#ffe9a8":"#ffc0a8"; g.fillText(msg.t,W/2,H/2-14);
+    g.font='15px "Hiragino Sans","Noto Sans JP",sans-serif';
+    g.strokeText(msg.s,W/2,H/2+16); g.fillStyle="#fff8e8cc"; g.fillText(msg.s,W/2,H/2+16);
+  }
+}
+
+function drawBall(){
+  if(phase==="sunk") return;
+  const b=ball;
+  g.beginPath(); g.ellipse(b.x,b.y+b.r*0.55,b.r*0.95,b.r*0.45,0,0,7);
+  g.fillStyle="#00000045"; g.fill();
+  const gr=g.createRadialGradient(b.x-b.r*.35,b.y-b.r*.4,b.r*.1,b.x,b.y,b.r);
+  gr.addColorStop(0,"#8a6440"); gr.addColorStop(.65,"#5d4228"); gr.addColorStop(1,"#3a2716");
+  g.beginPath(); g.arc(b.x,b.y,b.r,0,7); g.fillStyle=gr; g.fill();
+  // 転がりが見えるように斑点を回す
+  for(let i=0;i<11;i++){
+    const a=b.ang+i*2.1, rr=b.r*(0.24+0.62*((i*7)%5)/5);
+    const px=b.x+Math.cos(a)*rr, py=b.y+Math.sin(a)*rr;
+    g.beginPath(); g.arc(px,py,b.r*0.09,0,7);
+    g.fillStyle=`rgba(30,18,8,${.35+.25*((i%3)/2)})`; g.fill();
+  }
+  g.beginPath(); g.arc(b.x,b.y,b.r,0,7);
+  g.strokeStyle="#00000066"; g.lineWidth=2; g.stroke();
+  // 砂地に埋まっているうちは輪郭を強調
+  if(inSand(b.x,b.y)&&b.r<SAND_MIN){
+    g.beginPath(); g.arc(b.x,b.y,b.r+4,0,7);
+    g.strokeStyle="#c8892f"; g.lineWidth=2; g.setLineDash([3,3]); g.stroke(); g.setLineDash([]);
+  }
+}
+
+function drawBeetle(){
+  if(phase!=="aim") return;
+  const b=ball;
+  let ax=-1, ay=0;
+  if(drag){ const v=pullVec(); if(v.len>4){ const l=Math.hypot(v.x,v.y); ax=v.x/l; ay=v.y/l; } }
+  const bx=b.x+ax*(b.r+9), by=b.y+ay*(b.r+9), a=Math.atan2(ay,ax);
+  g.save(); g.translate(bx,by); g.rotate(a);
+  g.strokeStyle="#1c1208"; g.lineWidth=2;
+  for(const sgn of [-1,1]) for(const off of [-3,1,5]){
+    g.beginPath(); g.moveTo(off,0); g.lineTo(off-3,sgn*8); g.stroke();
+  }
+  g.beginPath(); g.ellipse(0,0,9,6,0,0,7);
+  g.fillStyle="#26170c"; g.fill();
+  g.beginPath(); g.ellipse(-7,0,4,4.5,0,0,7); g.fillStyle="#3b2513"; g.fill();
+  g.restore();
+}
+
+function drawSign(x,y,text){
+  g.save();
+  g.fillStyle="#00000035"; g.fillRect(x-4,y+2,8,44);
+  g.fillStyle="#6b4a24"; g.fillRect(x-4,y,8,44);
+  g.fillStyle="#00000035"; g.fillRect(x-72,y-32,144,34);
+  g.fillStyle="#c39a5c"; g.fillRect(x-74,y-34,144,34);
+  g.strokeStyle="#4a3016"; g.lineWidth=2; g.strokeRect(x-74,y-34,144,34);
+  g.fillStyle="#2e1c0b"; g.textAlign="center";
+  g.font='bold 15px "Hiragino Sans","Noto Sans JP",sans-serif';
+  g.fillText(text,x-2,y-11);
+  g.restore();
+}
+
+/* ===================== 起動時の検算 ===================== */
+// 「砂を抜けられる」かつ「巣穴に入る」打数が本当に3打以上あるか毎回確かめる
+function assertWindow(){
+  const ok=[];
+  for(let n=1;n<=20;n++){
+    const r=R0*Math.pow(GROW,n-1);
+    if(r>=SAND_MIN && sinkTolerance(r)>=TOL) ok.push(n);
+  }
+  const line=`成功しうる打数の窓: ${ok[0]}〜${ok[ok.length-1]}打 (${ok.length}打ぶん)`;
+  if(ok.length<3) console.error("レベル設計NG: 窓が3打未満 —",line);
+  else console.log("レベル設計OK —",line);
+  return ok;
+}
+assertWindow();
+window.__debug={get ball(){return ball;}, get shots(){return shots;},
+  get phase(){return phase;}, reset, assertWindow,
+  shoot(vx,vy){ if(phase!=="aim")return false; ball.vx=vx; ball.vy=vy;
+                shots++; phase="roll"; syncHud(); return true; }};
+
+reset(); tick();
+</script>
+</body>
+</html>
